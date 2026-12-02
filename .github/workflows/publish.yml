@@ -1,0 +1,70 @@
+name: Publish
+
+# Builds every recipe and pushes the apk repository to
+# ghcr.io/tuna-os/wolfi-packages:x86_64 as a COPY-compatible OCI image, with oras
+# (scripts/oras_distribution.py, from tunaos-packages). Never R2. Same shape as
+# projectbluefin/utah-packages, which tunaOS already consumes by digest.
+#
+# The repository is signed with a key this run makes; its public half ships inside the
+# image as repository/melange.rsa.pub. tunaOS pins the image by digest in
+# image-versions.yaml, and that pin is what makes the key trusted, as for tunaos-packages
+# gnome50-el10-x86_64. The image digest is also cosign-signed by this workflow.
+#
+# workflow_dispatch only: a publish needs the owner's OK (tunaOS AGENTS.md, program rules).
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install tools
+        run: python3 -m pip install --quiet pyyaml
+      - name: Build every recipe
+        env:
+          CONTAINER: docker
+        run: scripts/build.sh --all
+      - uses: ./.github/actions/install-oras
+      - uses: sigstore/cosign-installer@v4.1.4
+      - name: Push and sign the repository image
+        id: publish
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" packages melange.rsa melange.rsa.pub
+          repo="$RUNNER_TEMP/repo"
+          mkdir -p "$repo"
+          cp -a packages/x86_64 "$repo/"
+          cp melange.rsa.pub "$repo/"
+          test -s "$repo/x86_64/APKINDEX.tar.gz"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag=x86_64
+          python3 scripts/oras_distribution.py prepare --repository "$repo" \
+            --layout "$RUNNER_TEMP/layout" --format apk --target wolfi --architecture x86_64 > digest
+          echo "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # OCI image media types keep COPY --from compatibility. Never push a generic artifact.
+          oras cp --from-oci-layout "$RUNNER_TEMP/layout:repository" "${image}:${tag}"
+          ref="${image}@$(cat digest)"
+          cosign sign --yes "$ref"
+          # Fetch by the computed digest, never the tag: proves the pushed bytes match.
+          python3 scripts/oras_distribution.py pull --reference "$ref" \
+            --destination "$RUNNER_TEMP/roundtrip" --format apk --target wolfi --architecture x86_64 \
+            --identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/publish.yml@refs/heads/main"
+          diff -qr "$repo" "$RUNNER_TEMP/roundtrip"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Pin this in tunaOS image-versions.yaml: $ref" >> "$GITHUB_STEP_SUMMARY"
